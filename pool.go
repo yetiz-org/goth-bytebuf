@@ -38,7 +38,7 @@ func poolClassIndex(minCap int) int {
 // refcount 1, zeroed indices, and an unspecified readable content. Buffers
 // obtained via AcquireByteBuf must be returned with ReleaseByteBuf when the
 // caller is done.
-func AcquireByteBuf(minCap int) ByteBuf {
+func AcquireByteBuf(minCap int) (result ByteBuf) {
 	if minCap < 0 {
 		panic(ErrInsufficientSize)
 	}
@@ -53,10 +53,7 @@ func AcquireByteBuf(minCap int) ByteBuf {
 	}
 	b := pools[idx].Get().(*DefaultByteBuf)
 	b.refcnt.Store(1)
-	b.readerIndex = 0
-	b.writerIndex = 0
-	b.prevReaderIndex = 0
-	b.prevWriterIndex = 0
+	b.Reset()
 	b.poolIdx = int32(idx)
 	// Replace the backing array when it no longer matches the class size,
 	// which can happen if the pooled buffer's buf was detached by a grow.
@@ -88,10 +85,7 @@ func ReleaseByteBuf(bb ByteBuf) {
 		b.poolIdx = -1
 		return
 	}
-	b.readerIndex = 0
-	b.writerIndex = 0
-	b.prevReaderIndex = 0
-	b.prevWriterIndex = 0
+	b.Reset()
 	b.refcnt.Store(0)
 	pools[idx].Put(b)
 }

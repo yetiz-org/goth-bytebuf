@@ -1,10 +1,12 @@
 package buf
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
 	"math"
+	"strings"
 	"sync/atomic"
 )
 
@@ -34,9 +36,8 @@ type ByteBuf interface {
 	// Compact moves the readable region to the beginning of the buffer and adjusts indices (including marked indices).
 	Compact() ByteBuf
 	// EnsureCapacity guarantees that at least n bytes of writable space
-	// are available. It compacts when that alone suffices; otherwise it
-	// doubles the capacity to the smallest power-of-two that fits the
-	// required size and compacts the readable region to index 0.
+	// are available. It compacts when sufficient, otherwise it grows
+	// the buffer and preserves the active region including marked data.
 	EnsureCapacity(n int) ByteBuf
 	Skip(v int) ByteBuf
 	Clone() ByteBuf
@@ -45,6 +46,21 @@ type ByteBuf interface {
 	WriteBytes(bs []byte) ByteBuf
 	WriteString(s string) ByteBuf
 	WriteByteBuf(buf ByteBuf) ByteBuf
+	// WriteReader appends what reader yields until io.EOF. It panics with a
+	// read error, or with io.ErrNoProgress after 100 consecutive reads that
+	// return no data and no error. A *bytes.Buffer, *bytes.Reader,
+	// *strings.Reader, or a ByteBuf whose type this package defines, has a
+	// known length and is read for exactly that length. Any other reader,
+	// including another ByteBuf implementation or a wrapper of one, has an
+	// unknown length and is read until io.EOF. Before any read, it panics
+	// with ErrInsufficientSize if a reader of known length, or the readable
+	// bytes of any other ByteBuf, would take the total past math.MaxInt.
+	// Appended bytes become readable when it returns or panics,
+	// so a reader over this buffer, direct or wrapped, sees only the bytes
+	// readable before the call. The reader may read this buffer but must not
+	// write to it. A reader of unknown length must not read memory that the
+	// call writes into, such as room in the array given to NewSharedByteBuf,
+	// because later reads would see what earlier reads wrote.
 	WriteReader(reader io.Reader) ByteBuf
 	WriteInt16(v int16) ByteBuf
 	WriteInt32(v int32) ByteBuf
@@ -133,9 +149,12 @@ func EmptyByteBuf() ByteBuf {
 	return newDefaultByteBuf()
 }
 
-// NewSharedByteBuf wraps bs without copying. Writes that fit cap(bs) mutate
-// the original backing array; writes that exceed it detach into a freshly
-// allocated array and leave bs untouched.
+// NewSharedByteBuf wraps bs without copying. Writes that end within len(bs)
+// mutate the original backing array; writes that extend past it detach into
+// a freshly allocated array and leave bs, including its spare capacity,
+// untouched. WriteReader from a reader of unknown length needs 4 KiB of room
+// before each read, so it detaches once less than that remains within
+// len(bs), and bytes from earlier reads stay in bs.
 func NewSharedByteBuf(bs []byte) ByteBuf {
 	buf := newDefaultByteBuf()
 	buf.buf = bs
@@ -160,7 +179,7 @@ func (b *DefaultByteBuf) Write(p []byte) (n int, err error) {
 		return 0, nil
 	}
 
-	b.prepare(pl)
+	b._Prepare(pl)
 	copy(b.buf[b.writerIndex:], p)
 	b.writerIndex += pl
 	return pl, nil
@@ -188,32 +207,34 @@ func (b *DefaultByteBuf) WriteAt(p []byte, offset int64) (n int, err error) {
 	}
 
 	// Validate offset and prevent int overflow when converting to index
-	maxInt := int(^uint(0) >> 1)
-	if offset < 0 || offset > int64(maxInt-pl) {
+	if offset < 0 || offset > int64(math.MaxInt-pl) {
 		panic(ErrInsufficientSize)
 	}
 	off := int(offset)
 
-	expLen := off + pl
-	if expLen > b.Cap() {
-		b.prepare(expLen - b.Cap())
+	end := off + pl
+	reuse := end <= b.Cap()
+	if !reuse {
+		// Absolute writes must not compact or rebase any index.
+		next := make([]byte, b._CapacityFor(end))
+		copy(next, b.buf[:b.writerIndex])
+		b.buf = next
 	}
-	if expLen > b.writerIndex {
-		b.writerIndex = expLen
-	}
-
 	copy(b.buf[off:], p)
+
+	// Copy first because the input may itself be a view into the gap.
+	if reuse && off > b.writerIndex {
+		clear(b.buf[b.writerIndex:off])
+	}
+	b.writerIndex = max(b.writerIndex, end)
 	return pl, nil
 }
 
 // Close drops the backing array and clears all indices so the buffer holds
 // no storage. Cap() returns 0 afterwards.
-func (b *DefaultByteBuf) Close() error {
+func (b *DefaultByteBuf) Close() (err error) {
 	b.buf = nil
-	b.readerIndex = 0
-	b.writerIndex = 0
-	b.prevReaderIndex = 0
-	b.prevWriterIndex = 0
+	b.Reset()
 	return nil
 }
 
@@ -225,13 +246,15 @@ func (b *DefaultByteBuf) WriterIndex() int {
 	return b.writerIndex
 }
 
-func (b *DefaultByteBuf) MarkReaderIndex() ByteBuf {
-	b.prevReaderIndex = b.readerIndex
+// MarkReaderIndex records the reader index. prevReaderIndex stores its
+// bitwise complement, so every mark is negative and 0 means no mark.
+func (b *DefaultByteBuf) MarkReaderIndex() (result ByteBuf) {
+	b.prevReaderIndex = ^b.readerIndex
 	return b
 }
 
-func (b *DefaultByteBuf) ResetReaderIndex() ByteBuf {
-	b.readerIndex = b.prevReaderIndex
+func (b *DefaultByteBuf) ResetReaderIndex() (result ByteBuf) {
+	b.readerIndex = max(^b.prevReaderIndex, 0)
 	b.prevReaderIndex = 0
 	return b
 }
@@ -241,15 +264,24 @@ func (b *DefaultByteBuf) MarkWriterIndex() ByteBuf {
 	return b
 }
 
-func (b *DefaultByteBuf) ResetWriterIndex() ByteBuf {
+func (b *DefaultByteBuf) ResetWriterIndex() (result ByteBuf) {
 	b.writerIndex = b.prevWriterIndex
 	b.prevWriterIndex = 0
+
+	// A reader mark never exceeds the reader, so only a reader past the
+	// rolled back writer needs clamping.
+	if b.readerIndex > b.writerIndex {
+		b.readerIndex = b.writerIndex
+		if ^b.prevReaderIndex > b.writerIndex {
+			b.prevReaderIndex = ^b.writerIndex
+		}
+	}
 	return b
 }
 
 // Reset clears all indices (reader, writer, and marks) while keeping the
 // backing array. Cap() is unchanged. Use Close to release the backing array.
-func (b *DefaultByteBuf) Reset() ByteBuf {
+func (b *DefaultByteBuf) Reset() (result ByteBuf) {
 	b.readerIndex = 0
 	b.writerIndex = 0
 	b.prevReaderIndex = 0
@@ -285,12 +317,8 @@ func (b *DefaultByteBuf) Compact() ByteBuf {
 	shift := b.readerIndex
 	b.readerIndex = 0
 	b.writerIndex = readable
-	if b.prevReaderIndex > 0 {
-		if b.prevReaderIndex >= shift {
-			b.prevReaderIndex -= shift
-		} else {
-			b.prevReaderIndex = 0
-		}
+	if b.prevReaderIndex < 0 {
+		b.prevReaderIndex = ^max(^b.prevReaderIndex-shift, 0)
 	}
 	if b.prevWriterIndex > 0 {
 		if b.prevWriterIndex >= shift {
@@ -303,35 +331,21 @@ func (b *DefaultByteBuf) Compact() ByteBuf {
 }
 
 // EnsureCapacity guarantees that at least n bytes of writable space are
-// available. It compacts when that alone suffices; otherwise it doubles
-// the capacity to the smallest power-of-two that fits the required size
-// and compacts the readable region to index 0.
-func (b *DefaultByteBuf) EnsureCapacity(n int) ByteBuf {
+// available. Compaction and growth keep data from a reader mark, so the
+// reader index can remain nonzero afterwards.
+func (b *DefaultByteBuf) EnsureCapacity(n int) (result ByteBuf) {
 	if n < 0 {
 		panic(ErrInsufficientSize)
 	}
-	if n == 0 {
+	if n <= b.Cap()-b.writerIndex {
 		return b
 	}
-	if b.writerIndex+n <= b.Cap() {
+	kept := b.writerIndex - b._PreservedStart()
+	if n <= b.Cap()-kept {
+		b._Rebase(b.buf)
 		return b
 	}
-	// First try to compact if total capacity can satisfy after compaction
-	if b.ReadableBytes()+n <= b.Cap() {
-		return b.Compact()
-	}
-	// Double the capacity until it holds the existing readable region
-	// plus n writable bytes, then reallocate once via growTo which also
-	// compacts the readable region to index 0.
-	required := b.ReadableBytes() + n
-	newCap := b.Cap()
-	if newCap == 0 {
-		newCap = 32
-	}
-	for newCap < required {
-		newCap *= 2
-	}
-	b.growTo(newCap)
+	b._GrowTo(b._CapacityFor(kept + n))
 	return b
 }
 
@@ -343,36 +357,13 @@ func (b *DefaultByteBuf) Cap() int {
 	return len(b.buf)
 }
 
-func (b *DefaultByteBuf) Grow(v int) ByteBuf {
-	if v <= 0 {
-		return b
+func (b *DefaultByteBuf) Grow(v int) (result ByteBuf) {
+	if v > 0 {
+		if v > math.MaxInt-b.Cap() {
+			panic(ErrInsufficientSize)
+		}
+		b._GrowTo(b.Cap() + v)
 	}
-
-	// Calculate the minimum offset to preserve marked indices
-	var offset int
-	if b.prevReaderIndex == 0 {
-		offset = b.readerIndex
-	} else {
-		offset = b.prevReaderIndex
-		b.prevReaderIndex = 0
-	}
-
-	// Only copy the active data region (from offset to writerIndex)
-	activeSize := b.writerIndex - offset
-	tb := make([]byte, b.Cap()+v)
-
-	if activeSize > 0 {
-		copy(tb, b.buf[offset:b.writerIndex])
-	}
-
-	// Adjust indices
-	b.readerIndex -= offset
-	b.writerIndex -= offset
-	if b.prevWriterIndex > 0 {
-		b.prevWriterIndex -= offset
-	}
-
-	b.buf = tb
 	return b
 }
 
@@ -407,54 +398,127 @@ func (b *DefaultByteBuf) Clone() ByteBuf {
 }
 
 // AppendByte appends a single byte and returns the ByteBuf for chaining.
-func (b *DefaultByteBuf) AppendByte(c byte) ByteBuf {
-	b.prepare(1)
+func (b *DefaultByteBuf) AppendByte(c byte) (result ByteBuf) {
+	b._Prepare(1)
 	b.buf[b.writerIndex] = c
 	b.writerIndex++
 	return b
 }
 
 // WriteByte implements io.ByteWriter interface with error return
-func (b *DefaultByteBuf) WriteByte(c byte) error {
-	b.prepare(1)
+func (b *DefaultByteBuf) WriteByte(c byte) (err error) {
+	b._Prepare(1)
 	b.buf[b.writerIndex] = c
 	b.writerIndex++
 	return nil // ByteBuf operations are designed to not fail for memory allocation
 }
 
-func (b *DefaultByteBuf) WriteBytes(bs []byte) ByteBuf {
+func (b *DefaultByteBuf) WriteBytes(bs []byte) (result ByteBuf) {
 	pl := len(bs)
-	b.prepare(pl)
+	b._Prepare(pl)
 	copy(b.buf[b.writerIndex:], bs)
 	b.writerIndex += pl
 	return b
 }
 
-func (b *DefaultByteBuf) WriteByteBuf(buf ByteBuf) ByteBuf {
+func (b *DefaultByteBuf) WriteByteBuf(buf ByteBuf) (result ByteBuf) {
 	if buf == nil {
 		panic(ErrNilObject)
 	}
 
+	// Reject before Bytes, which consolidates a composite source.
+	if buf.ReadableBytes() > math.MaxInt-b.writerIndex {
+		panic(ErrInsufficientSize)
+	}
 	b.WriteBytes(buf.Bytes())
 	return b
 }
 
-// writeReaderChunk is the minimum writable tail WriteReader keeps available
-// before handing the underlying slice to reader.Read.
+// writeReaderChunk is the minimum space reserved for an unsized reader.
 const writeReaderChunk = 4 * 1024
 
-func (b *DefaultByteBuf) WriteReader(reader io.Reader) ByteBuf {
+// _MaxEmptyReads bounds consecutive (0, nil) reads, matching bufio.
+const _MaxEmptyReads = 100
+
+func (b *DefaultByteBuf) WriteReader(reader io.Reader) (result ByteBuf) {
 	if reader == nil {
 		panic(ErrNilObject)
 	}
+	b._WriteReader(reader, math.MaxInt-b.writerIndex, false)
+	return b
+}
 
-	for {
-		if b.Cap()-b.writerIndex < writeReaderChunk {
-			b.prepare(writeReaderChunk)
+// _WriteReader reads reader until EOF and panics before exceeding limit bytes.
+// checked reports that the caller already compared the length of a ByteBuf
+// reader with limit.
+func (b *DefaultByteBuf) _WriteReader(reader io.Reader, limit int, checked bool) {
+	// These readers have an exact length and fill a read in one call, which
+	// copies correctly even from memory that b's room shares. Avoid growing
+	// the destination just to discover EOF after an exact fit.
+	remaining := -1
+	switch r := reader.(type) {
+	case *bytes.Buffer:
+		remaining = r.Len()
+	case *bytes.Reader:
+		remaining = r.Len()
+	case *strings.Reader:
+		remaining = r.Len()
+	case *DefaultByteBuf:
+		remaining = r.ReadableBytes()
+	case *defaultCompositeByteBuf:
+		remaining = r.ReadableBytes()
+	case ByteBuf:
+		// Another implementation, such as a wrapper, may read in pieces, so it
+		// is read like any reader once its length is known to fit.
+		if !checked && r.ReadableBytes() > limit {
+			panic(ErrInsufficientSize)
 		}
-		n, err := reader.Read(b.buf[b.writerIndex:b.Cap()])
-		if n > 0 {
-			b.writerIndex += n
+	}
+	if remaining > limit {
+		panic(ErrInsufficientSize)
+	}
+
+	// Publish what was read only when done, even on panic, so a reader over
+	// b itself never sees bytes this call appends.
+	pending := 0
+	defer func() { b.writerIndex += pending }()
+	empty := 0
+	for remaining != 0 {
+		// Reserve the known length, or 4 KiB for an unknown one even when
+		// limit is smaller or zero, so a shared array detaches as before. The
+		// read itself still stops at limit.
+		start := b.writerIndex + pending
+		reserve := remaining
+		if remaining < 0 {
+			reserve = min(writeReaderChunk, math.MaxInt-start)
+		}
+
+		// Growth must keep the pending bytes, so count them only there. It
+		// may move the indices, so start is taken again.
+		if reserve > len(b.buf)-start {
+			b.writerIndex = start
+			b._GrowTo(b._CapacityFor(start + reserve))
+			b.writerIndex -= pending
+			start = b.writerIndex + pending
+		}
+		var n int
+		var err error
+		if limit == 0 {
+			// Without room, only a confirmed extra byte is an overflow.
+			var probe [1]byte
+			n, err = reader.Read(probe[:])
+			if n != 0 {
+				panic(ErrInsufficientSize)
+			}
+		} else {
+			dst := b.buf[start:]
+			dst = dst[:min(len(dst), limit)]
+			n, err = reader.Read(dst)
+			if n < 0 || n > len(dst) {
+				panic(ErrInsufficientSize)
+			}
+			pending += n
+			limit -= n
 		}
 		if err == io.EOF {
 			break
@@ -462,20 +526,28 @@ func (b *DefaultByteBuf) WriteReader(reader io.Reader) ByteBuf {
 		if err != nil {
 			panic(err)
 		}
-		if n == 0 { // defensive break in case of weird readers
-			break
+		if n > 0 {
+			empty = 0
+			if remaining > 0 {
+				remaining -= n
+			}
+			continue
+		}
+
+		// (0, nil) is not EOF, so retry a bounded number of times.
+		empty++
+		if empty == _MaxEmptyReads {
+			panic(io.ErrNoProgress)
 		}
 	}
-
-	return b
 }
 
-func (b *DefaultByteBuf) WriteString(s string) ByteBuf {
+func (b *DefaultByteBuf) WriteString(s string) (result ByteBuf) {
 	sl := len(s)
 	if sl == 0 {
 		return b
 	}
-	b.prepare(sl)
+	b._Prepare(sl)
 	copy(b.buf[b.writerIndex:], s)
 	b.writerIndex += sl
 	return b
@@ -496,36 +568,36 @@ func (b *DefaultByteBuf) WriteInt64(v int64) ByteBuf {
 	return b
 }
 
-func (b *DefaultByteBuf) WriteUInt16(v uint16) ByteBuf {
-	b.prepare(2)
+func (b *DefaultByteBuf) WriteUInt16(v uint16) (result ByteBuf) {
+	b._Prepare(2)
 	binary.BigEndian.PutUint16(b.buf[b.writerIndex:], v)
 	b.writerIndex += 2
 	return b
 }
 
-func (b *DefaultByteBuf) WriteUInt32(v uint32) ByteBuf {
-	b.prepare(4)
+func (b *DefaultByteBuf) WriteUInt32(v uint32) (result ByteBuf) {
+	b._Prepare(4)
 	binary.BigEndian.PutUint32(b.buf[b.writerIndex:], v)
 	b.writerIndex += 4
 	return b
 }
 
-func (b *DefaultByteBuf) WriteUInt64(v uint64) ByteBuf {
-	b.prepare(8)
+func (b *DefaultByteBuf) WriteUInt64(v uint64) (result ByteBuf) {
+	b._Prepare(8)
 	binary.BigEndian.PutUint64(b.buf[b.writerIndex:], v)
 	b.writerIndex += 8
 	return b
 }
 
-func (b *DefaultByteBuf) WriteFloat32(v float32) ByteBuf {
-	b.prepare(4)
+func (b *DefaultByteBuf) WriteFloat32(v float32) (result ByteBuf) {
+	b._Prepare(4)
 	binary.BigEndian.PutUint32(b.buf[b.writerIndex:], math.Float32bits(v))
 	b.writerIndex += 4
 	return b
 }
 
-func (b *DefaultByteBuf) WriteFloat64(v float64) ByteBuf {
-	b.prepare(8)
+func (b *DefaultByteBuf) WriteFloat64(v float64) (result ByteBuf) {
+	b._Prepare(8)
 	binary.BigEndian.PutUint64(b.buf[b.writerIndex:], math.Float64bits(v))
 	b.writerIndex += 8
 	return b
@@ -546,36 +618,36 @@ func (b *DefaultByteBuf) WriteInt64LE(v int64) ByteBuf {
 	return b
 }
 
-func (b *DefaultByteBuf) WriteUInt16LE(v uint16) ByteBuf {
-	b.prepare(2)
+func (b *DefaultByteBuf) WriteUInt16LE(v uint16) (result ByteBuf) {
+	b._Prepare(2)
 	binary.LittleEndian.PutUint16(b.buf[b.writerIndex:], v)
 	b.writerIndex += 2
 	return b
 }
 
-func (b *DefaultByteBuf) WriteUInt32LE(v uint32) ByteBuf {
-	b.prepare(4)
+func (b *DefaultByteBuf) WriteUInt32LE(v uint32) (result ByteBuf) {
+	b._Prepare(4)
 	binary.LittleEndian.PutUint32(b.buf[b.writerIndex:], v)
 	b.writerIndex += 4
 	return b
 }
 
-func (b *DefaultByteBuf) WriteUInt64LE(v uint64) ByteBuf {
-	b.prepare(8)
+func (b *DefaultByteBuf) WriteUInt64LE(v uint64) (result ByteBuf) {
+	b._Prepare(8)
 	binary.LittleEndian.PutUint64(b.buf[b.writerIndex:], v)
 	b.writerIndex += 8
 	return b
 }
 
-func (b *DefaultByteBuf) WriteFloat32LE(v float32) ByteBuf {
-	b.prepare(4)
+func (b *DefaultByteBuf) WriteFloat32LE(v float32) (result ByteBuf) {
+	b._Prepare(4)
 	binary.LittleEndian.PutUint32(b.buf[b.writerIndex:], math.Float32bits(v))
 	b.writerIndex += 4
 	return b
 }
 
-func (b *DefaultByteBuf) WriteFloat64LE(v float64) ByteBuf {
-	b.prepare(8)
+func (b *DefaultByteBuf) WriteFloat64LE(v float64) (result ByteBuf) {
+	b._Prepare(8)
 	binary.LittleEndian.PutUint64(b.buf[b.writerIndex:], math.Float64bits(v))
 	b.writerIndex += 8
 	return b
@@ -623,14 +695,16 @@ func (b *DefaultByteBuf) ReadByteBuf(len int) ByteBuf {
 	return buf
 }
 
-func (b *DefaultByteBuf) ReadWriter(writer io.Writer) ByteBuf {
+func (b *DefaultByteBuf) ReadWriter(writer io.Writer) (result ByteBuf) {
 	bs := b.Bytes()
 	n, err := writer.Write(bs)
-	b.ReadBytes(n)
+	b.Skip(n)
 	if err != nil {
 		panic(err)
 	}
-
+	if n != len(bs) {
+		panic(io.ErrShortWrite)
+	}
 	return b
 }
 
@@ -758,53 +832,51 @@ func (b *DefaultByteBuf) ReadFloat64LE() float64 {
 	return result
 }
 
-// prepare guarantees at least i more writable bytes at writerIndex, doubling
-// the capacity in a single reallocation and compacting the readable region
-// to the start when a new backing array is needed.
-func (b *DefaultByteBuf) prepare(i int) {
-	if i <= 0 {
-		return
+// _CapacityFor preserves the doubling policy, including non-power-of-two views.
+func (b *DefaultByteBuf) _CapacityFor(required int) (size int) {
+	if required < 0 {
+		panic(ErrInsufficientSize)
 	}
-	required := b.writerIndex + i
-	if required <= b.Cap() {
-		return
+	size = b.Cap()
+	if size == 0 {
+		size = 32
 	}
-
-	newCap := b.Cap()
-	if newCap == 0 {
-		newCap = 32
+	for size < required {
+		if size > math.MaxInt/2 {
+			return required
+		}
+		size *= 2
 	}
-	for newCap < required {
-		newCap *= 2
-	}
-
-	b.growTo(newCap)
+	return size
 }
 
-// growTo reallocates the backing array to newCap and compacts the active
-// region (from the oldest preserved index) to the start. Marked indices are
-// adjusted so they remain valid after the move.
-func (b *DefaultByteBuf) growTo(newCap int) {
-	var offset int
-	if b.prevReaderIndex == 0 {
-		offset = b.readerIndex
-	} else {
-		offset = b.prevReaderIndex
-		b.prevReaderIndex = 0
+func (b *DefaultByteBuf) _Prepare(n int) {
+	if n > b.Cap()-b.writerIndex {
+		b._GrowTo(b._CapacityFor(b.writerIndex + n))
 	}
+}
 
-	activeSize := b.writerIndex - offset
-	tb := make([]byte, newCap)
-	if activeSize > 0 {
-		copy(tb, b.buf[offset:b.writerIndex])
+func (b *DefaultByteBuf) _PreservedStart() (start int) {
+	if b.prevReaderIndex < 0 {
+		return ^b.prevReaderIndex
 	}
+	return b.readerIndex
+}
 
+func (b *DefaultByteBuf) _GrowTo(newCap int) {
+	b._Rebase(make([]byte, newCap))
+}
+
+// _Rebase moves the data from the reader mark, or the reader when unmarked,
+// to the start of next and shifts the indices. next may be b.buf itself.
+func (b *DefaultByteBuf) _Rebase(next []byte) {
+	offset := b._PreservedStart()
+	copy(next, b.buf[offset:b.writerIndex])
 	b.readerIndex -= offset
 	b.writerIndex -= offset
-	if b.prevWriterIndex > 0 {
-		b.prevWriterIndex -= offset
-	}
-	b.buf = tb
+	b.prevReaderIndex = max(b.prevReaderIndex, ^0)
+	b.prevWriterIndex = max(0, b.prevWriterIndex-offset)
+	b.buf = next
 }
 
 // Slice returns a view that shares the backing array with b. The view
@@ -812,8 +884,8 @@ func (b *DefaultByteBuf) growTo(newCap int) {
 // bytes. Mutations through the view within its capacity are visible to b.
 // A write that needs to grow beyond the initial capacity allocates a fresh
 // backing array inside the view and detaches it from b.
-func (b *DefaultByteBuf) Slice(from, length int) ByteBuf {
-	if from < 0 || length < 0 || from+length > b.ReadableBytes() {
+func (b *DefaultByteBuf) Slice(from, length int) (result ByteBuf) {
+	if from < 0 || length < 0 || from > b.ReadableBytes()-length {
 		panic(ErrInsufficientSize)
 	}
 	start := b.readerIndex + from

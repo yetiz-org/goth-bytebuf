@@ -6,7 +6,10 @@ import (
 	"io"
 	"math"
 	"net"
+	"slices"
+	"sort"
 	"sync/atomic"
+	"unsafe"
 )
 
 // ErrCompositeOutOfRange is raised when a composite read or slice request
@@ -17,7 +20,9 @@ var ErrCompositeOutOfRange = errors.New("composite byte buf: out of range")
 // component byte slices. Reads walk the components without copying; writes
 // land in an internal writable tail so earlier components stay untouched.
 // Components alias their sources, so mutations through the source (within
-// the original capacity) remain visible through the composite.
+// the original capacity) remain visible through the composite. WriteTo and
+// ReadWriter write one component at a time, so their writer must not write
+// into memory that a later component shares.
 //
 // CompositeByteBuf is NOT goroutine-safe.
 type CompositeByteBuf interface {
@@ -29,10 +34,15 @@ type CompositeByteBuf interface {
 	// AddComponent appends a component that aliases the readable region of
 	// bb. The composite does not Retain bb; the caller keeps ownership of
 	// bb's lifecycle. Mutations to bb's readable region (within its
-	// original capacity) remain visible through the composite.
+	// original capacity) remain visible through the composite. If adding bb
+	// panics, c keeps the components, capacity, indices and marks it had
+	// before, even when bb's methods changed them; bytes written over its
+	// content and reference count changes stay.
 	AddComponent(bb ByteBuf) CompositeByteBuf
 
-	// AddComponents is the variadic form of AddComponent.
+	// AddComponents is the variadic form of AddComponent. If adding any of
+	// bbs panics, none of them stays added, and c is restored as for
+	// AddComponent.
 	AddComponents(bbs ...ByteBuf) CompositeByteBuf
 }
 
@@ -41,15 +51,31 @@ type compositeComponent struct {
 	endOffset int // cumulative length up to and including this component
 }
 
+// _AddState is the part of a composite that adding components may change,
+// including indices that code outside this package can move from Bytes. The
+// tail's reader index and marks stay zero, so its buffer and writer index
+// cover it.
+type _AddState struct {
+	_Parts      []compositeComponent
+	_Tail       *DefaultByteBuf
+	_TailBuf    []byte
+	_TailWriter int
+	_Reader     int
+	_Writer     int
+	_PrevReader int
+	_PrevWriter int
+}
+
 type defaultCompositeByteBuf struct {
-	components      []compositeComponent
-	tail            *DefaultByteBuf // when non-nil, last component aliases tail.Bytes()
-	readerIdx       int
-	writerIdx       int
-	prevReaderIdx   int
-	prevWriterIdx   int
-	lastHit         int
-	refcnt          atomic.Int32
+	components    []compositeComponent
+	tail          *DefaultByteBuf // when non-nil, last component aliases tail.Bytes()
+	readerIdx     int
+	writerIdx     int
+	prevReaderIdx int
+	prevWriterIdx int
+	lastHit       int
+	refcnt        atomic.Int32
+	_Pinned       bool // a pending restore needs the slots of components
 }
 
 // Compile-time assertions guarding the ByteBuf / Slicer / RefCounted /
@@ -64,54 +90,175 @@ var (
 
 // NewCompositeByteBuf creates an empty composite with refcount 1 and
 // appends the provided components.
-func NewCompositeByteBuf(bbs ...ByteBuf) CompositeByteBuf {
+func NewCompositeByteBuf(bbs ...ByteBuf) (result CompositeByteBuf) {
 	c := &defaultCompositeByteBuf{}
 	c.refcnt.Store(1)
+	switch len(bbs) {
+	case 0:
+		return c
+	case 1:
+		return c.AddComponent(bbs[0])
+	}
 	return c.AddComponents(bbs...)
 }
 
 // AddComponent appends bb's readable region as a new component. When bb is
 // itself a CompositeByteBuf, the underlying components are flattened in so
 // nested composites do not accumulate.
-func (c *defaultCompositeByteBuf) AddComponent(bb ByteBuf) CompositeByteBuf {
+func (c *defaultCompositeByteBuf) AddComponent(bb ByteBuf) (result CompositeByteBuf) {
 	if bb == nil {
 		panic(ErrNilObject)
 	}
-	if sub, ok := bb.(*defaultCompositeByteBuf); ok {
-		c.appendFlattened(sub)
-		return c
+	switch b := bb.(type) {
+	case *defaultCompositeByteBuf:
+		c._AppendFlattened(b)
+	case *DefaultByteBuf:
+		c._AppendBytes(b.Bytes())
+	default:
+		c._External(bb, true)
 	}
-	bs := bb.Bytes()
+	return c
+}
+
+// _AppendBytes appends bs as a component that aliases it.
+func (c *defaultCompositeByteBuf) _AppendBytes(bs []byte) {
 	if len(bs) == 0 {
-		return c
+		return
 	}
-	c.tail = nil
+	c._CheckRoom(len(bs))
+	c._SealTail()
 	end := c.writerIdx + len(bs)
 	c.components = append(c.components, compositeComponent{data: bs, endOffset: end})
 	c.writerIdx = end
-	return c
 }
 
-// AddComponents applies AddComponent to each provided ByteBuf in order.
-func (c *defaultCompositeByteBuf) AddComponents(bbs ...ByteBuf) CompositeByteBuf {
-	for _, bb := range bbs {
-		if bb == nil {
-			panic(ErrNilObject)
+// _External checks that the readable bytes of bb, a ByteBuf implemented
+// outside this package, fit after c, and appends them as a component when add
+// is set. Its methods may change c through a wrapper of c, for example by
+// compacting, growing or writing it, so c is restored if this panics, as
+// AddComponents does.
+func (c *defaultCompositeByteBuf) _External(bb ByteBuf, add bool) {
+	// Plain locals keep the save cheap; the state is built only to restore.
+	parts, tail, pinned := c.components, c.tail, c._Pinned
+	reader, writer, prevReader, prevWriter := c.readerIdx, c.writerIdx, c.prevReaderIdx, c.prevWriterIdx
+	var tailBuf []byte
+	tailWriter := 0
+	if tail != nil {
+		tailBuf, tailWriter = tail.buf, tail.writerIndex
+	}
+
+	// Only bb calls back into c, so only its calls need the saved slots kept.
+	c._Pinned = true
+	done := false
+	defer func() {
+		if !done {
+			c._Restore(&_AddState{parts, tail, tailBuf, tailWriter, reader, writer, prevReader, prevWriter})
 		}
+		c._Pinned = pinned
+	}()
+
+	// Reject before Bytes, which may consolidate a composite that bb wraps.
+	c._CheckRoom(bb.ReadableBytes())
+	if add {
+		c._AppendBytes(bb.Bytes())
+	}
+	done = true
+}
+
+// _Restore puts back the state saved before adding components panicked.
+// Appends may have filled the spare capacity of the saved parts, and the tail
+// may have been sealed, grown, written or trimmed together with the last part
+// that views it. Without a tail, and in other slots, parts change only after
+// _Unpin has copied them.
+func (c *defaultCompositeByteBuf) _Restore(state *_AddState) {
+	parts := state._Parts
+	clear(parts[len(parts):cap(parts)])
+
+	// A tail is the last component, which views its written bytes.
+	if state._Tail != nil {
+		state._Tail.buf, state._Tail.writerIndex = state._TailBuf, state._TailWriter
+		parts[len(parts)-1] = compositeComponent{data: state._TailBuf[:state._TailWriter], endOffset: state._Writer}
+	}
+	c.components, c.tail, c.lastHit = parts, state._Tail, 0
+	c.readerIdx, c.writerIdx = state._Reader, state._Writer
+	c.prevReaderIdx, c.prevWriterIdx = state._PrevReader, state._PrevWriter
+}
+
+// _Unpin copies the component slots before they change in place while a
+// pending restore still needs them.
+func (c *defaultCompositeByteBuf) _Unpin() {
+	if c._Pinned {
+		c.components = slices.Clone(c.components)
+		c._Pinned = false
+	}
+}
+
+// AddComponents applies AddComponent to each provided ByteBuf in order. When
+// one of them panics, the components added before it are removed again.
+func (c *defaultCompositeByteBuf) AddComponents(bbs ...ByteBuf) (result CompositeByteBuf) {
+	// A single AddComponent already leaves c unchanged when it panics.
+	switch len(bbs) {
+	case 0:
+		return c
+	case 1:
+		return c.AddComponent(bbs[0])
+	}
+
+	// Save before reserving, so a failed batch also gives the growth back.
+	parts, tail := c.components, c.tail
+	reader, writer, prevReader, prevWriter := c.readerIdx, c.writerIdx, c.prevReaderIdx, c.prevWriterIdx
+	if len(bbs) > cap(c.components)-len(c.components) {
+		// Exclude empty buffers without calling user implementations twice.
+		count := len(bbs)
+		for _, bb := range bbs {
+			switch b := bb.(type) {
+			case *DefaultByteBuf:
+				if b != nil && b.ReadableBytes() == 0 {
+					count--
+				}
+			case *defaultCompositeByteBuf:
+				if b != nil && b.ReadableBytes() == 0 {
+					count--
+				}
+			}
+		}
+		if count == 0 {
+			return c
+		}
+		c.components = slices.Grow(c.components, count)
+	}
+
+	// An earlier element can change the tail from its methods and still succeed.
+	var tailBuf []byte
+	tailWriter := 0
+	if tail != nil {
+		tailBuf, tailWriter = tail.buf, tail.writerIndex
+	}
+
+	// Restore without recover, so every panic, including panic(nil), propagates.
+	done := false
+	defer func() {
+		if !done {
+			c._Restore(&_AddState{parts, tail, tailBuf, tailWriter, reader, writer, prevReader, prevWriter})
+		}
+	}()
+	for _, bb := range bbs {
 		c.AddComponent(bb)
 	}
+	done = true
 	return c
 }
 
-// appendFlattened copies sub's readable component slices (not the bytes
+// _AppendFlattened copies sub's readable component slices (not the bytes
 // themselves) into c.
-func (c *defaultCompositeByteBuf) appendFlattened(sub *defaultCompositeByteBuf) {
+func (c *defaultCompositeByteBuf) _AppendFlattened(sub *defaultCompositeByteBuf) {
 	readable := sub.ReadableBytes()
 	if readable == 0 {
 		return
 	}
-	c.tail = nil
-	startComp, startOff := sub.locate(sub.readerIdx)
+	c._CheckRoom(readable)
+	c._SealTail()
+	startComp, startOff := sub._Locate(sub.readerIdx)
 	first := sub.components[startComp].data[startOff:]
 	if len(first) >= readable {
 		first = first[:readable]
@@ -137,41 +284,24 @@ func (c *defaultCompositeByteBuf) appendFlattened(sub *defaultCompositeByteBuf) 
 	c.writerIdx = acc
 }
 
-// locate maps an absolute position in [0, writerIdx) to the component
-// containing that byte and its offset within that component. Caches the
-// most recent hit so sequential access stays O(1).
-func (c *defaultCompositeByteBuf) locate(pos int) (compIdx, offsetIn int) {
+// _Locate checks the current and next component for sequential access.
+// Non-local jumps search the cumulative offsets instead of walking every segment.
+func (c *defaultCompositeByteBuf) _Locate(pos int) (compIdx, offsetIn int) {
 	if pos < 0 || pos >= c.writerIdx {
 		panic(ErrCompositeOutOfRange)
 	}
 	i := c.lastHit
-	if i >= len(c.components) {
-		i = 0
-	}
 	if pos >= c.components[i].endOffset {
-		for i < len(c.components) && pos >= c.components[i].endOffset {
-			i++
-		}
-	} else {
-		start := 0
-		if i > 0 {
-			start = c.components[i-1].endOffset
-		}
-		for i > 0 && pos < start {
-			i--
-			if i > 0 {
-				start = c.components[i-1].endOffset
-			} else {
-				start = 0
-			}
-		}
+		i++
+	}
+	part := &c.components[i]
+	start := part.endOffset - len(part.data)
+	if pos < start || pos >= part.endOffset {
+		i = sort.Search(len(c.components), func(j int) bool { return c.components[j].endOffset > pos })
+		start = c.components[i].endOffset - len(c.components[i].data)
 	}
 	c.lastHit = i
-	startOfComp := 0
-	if i > 0 {
-		startOfComp = c.components[i-1].endOffset
-	}
-	return i, pos - startOfComp
+	return i, pos - start
 }
 
 // ---------- index / state management ----------
@@ -183,11 +313,11 @@ func (c *defaultCompositeByteBuf) ReadableBytes() int {
 }
 
 // Cap reports the total storage capacity: the sum of all component lengths
-// plus the spare capacity in the writable tail.
-func (c *defaultCompositeByteBuf) Cap() int {
-	total := c.writerIdx
+// plus the spare capacity in the writable tail, limited to math.MaxInt.
+func (c *defaultCompositeByteBuf) Cap() (total int) {
+	total = c.writerIdx
 	if c.tail != nil {
-		total += c.tail.Cap() - c.tail.writerIndex
+		total += min(c.tail.Cap()-c.tail.writerIndex, math.MaxInt-c.writerIdx)
 	}
 	return total
 }
@@ -208,14 +338,44 @@ func (c *defaultCompositeByteBuf) MarkWriterIndex() ByteBuf {
 	return c
 }
 
-func (c *defaultCompositeByteBuf) ResetWriterIndex() ByteBuf {
-	c.writerIdx = c.prevWriterIdx
+// ResetWriterIndex rolls the writer back to the marked index. When the mark
+// lies in the writable tail, later writes that fit its existing capacity
+// reuse the discarded storage there, as with DefaultByteBuf, so views of the
+// discarded bytes can observe them. A rollback across components drops the
+// tail and keeps the views intact.
+func (c *defaultCompositeByteBuf) ResetWriterIndex() (result ByteBuf) {
+	end := c.prevWriterIdx
 	c.prevWriterIdx = 0
+	if end == c.writerIdx {
+		return c
+	}
+
+	// Rewind both the component list and its writable backing storage.
+	if c.tail != nil && end >= c.writerIdx-c.tail.writerIndex {
+		c.tail.writerIndex -= c.writerIdx - end
+		last := &c.components[len(c.components)-1]
+		last.data = last.data[:c.tail.writerIndex]
+		last.endOffset = end
+	} else {
+		c._Unpin()
+		c.tail = nil
+		keep := 0
+		if end > 0 {
+			i, off := c._Locate(end - 1)
+			keep = i + 1
+			c.components[i].data = c.components[i].data[:off+1]
+			c.components[i].endOffset = end
+		}
+		c.components = slices.Delete(c.components, keep, len(c.components))
+	}
+	c.writerIdx = end
+	c.readerIdx = min(c.readerIdx, end)
+	c.prevReaderIdx = min(c.prevReaderIdx, end)
+	c.lastHit = 0
 	return c
 }
 
-// Reset clears all indices (reader, writer, and marks) while keeping the
-// components. Use Close to drop components and backing storage.
+// Reset drops all components and clears the indices and marks.
 func (c *defaultCompositeByteBuf) Reset() ByteBuf {
 	c.readerIdx = 0
 	c.writerIdx = 0
@@ -260,16 +420,17 @@ func (c *defaultCompositeByteBuf) Skip(v int) ByteBuf {
 // spans multiple components, those components are consolidated into one
 // first so the returned slice honors the mutable-view contract on
 // subsequent calls as well.
-func (c *defaultCompositeByteBuf) Bytes() []byte {
+func (c *defaultCompositeByteBuf) Bytes() (result []byte) {
 	readable := c.ReadableBytes()
 	if readable == 0 {
 		return []byte{}
 	}
-	startComp, startOff := c.locate(c.readerIdx)
+	startComp, startOff := c._Locate(c.readerIdx)
 	remainInFirst := len(c.components[startComp].data) - startOff
 	if remainInFirst >= readable {
 		return c.components[startComp].data[startOff : startOff+readable]
 	}
+
 	// Lazy consolidate from startComp onwards into a single component.
 	merged := make([]byte, readable)
 	copied := copy(merged, c.components[startComp].data[startOff:])
@@ -299,13 +460,13 @@ func (c *defaultCompositeByteBuf) Bytes() []byte {
 
 // BytesCopy returns an independent copy of the readable region and does
 // not mutate internal state.
-func (c *defaultCompositeByteBuf) BytesCopy() []byte {
+func (c *defaultCompositeByteBuf) BytesCopy() (result []byte) {
 	readable := c.ReadableBytes()
 	if readable == 0 {
 		return []byte{}
 	}
 	out := make([]byte, readable)
-	startComp, startOff := c.locate(c.readerIdx)
+	startComp, startOff := c._Locate(c.readerIdx)
 	copied := copy(out, c.components[startComp].data[startOff:])
 	for i := startComp + 1; copied < readable; i++ {
 		copied += copy(out[copied:], c.components[i].data)
@@ -313,79 +474,36 @@ func (c *defaultCompositeByteBuf) BytesCopy() []byte {
 	return out
 }
 
-// decomposeReadable returns the component slices covering the readable
-// region in order. It is used internally by WriteTo to hand segments to
-// net.Buffers.WriteTo without an intermediate copy.
-func (c *defaultCompositeByteBuf) decomposeReadable() [][]byte {
-	readable := c.ReadableBytes()
-	if readable == 0 {
-		return nil
-	}
-	startComp, startOff := c.locate(c.readerIdx)
-	out := make([][]byte, 0, len(c.components)-startComp)
-	first := c.components[startComp].data[startOff:]
-	if len(first) >= readable {
-		out = append(out, first[:readable])
-		return out
-	}
-	out = append(out, first)
-	remain := readable - len(first)
-	for i := startComp + 1; i < len(c.components) && remain > 0; i++ {
-		seg := c.components[i].data
-		if len(seg) >= remain {
-			out = append(out, seg[:remain])
-			remain = 0
-			break
-		}
-		out = append(out, seg)
-		remain -= len(seg)
-	}
-	return out
-}
-
 // Compact drops components whose bytes are fully consumed and trims the
 // front of the first partially-consumed component. The readable region is
 // preserved; readerIdx resets to 0 and marked indices shift accordingly.
-func (c *defaultCompositeByteBuf) Compact() ByteBuf {
+func (c *defaultCompositeByteBuf) Compact() (result ByteBuf) {
 	if c.readerIdx == 0 {
 		return c
 	}
-	shift := c.readerIdx
 	if c.readerIdx >= c.writerIdx {
-		// Everything consumed: drop all components.
-		c.components = nil
-		c.tail = nil
-		c.readerIdx = 0
-		c.writerIdx = 0
-		c.prevReaderIdx = 0
-		c.prevWriterIdx = 0
-		c.lastHit = 0
-		return c
+		return c.Reset()
 	}
-	compIdx, offsetIn := c.locate(c.readerIdx)
-	c.components = append(c.components[:0], c.components[compIdx:]...)
+	shift := c.readerIdx
+	compIdx, offsetIn := c._Locate(shift)
+	c._Unpin()
+	c.components = slices.Delete(c.components, 0, compIdx)
 	if offsetIn > 0 {
 		c.components[0].data = c.components[0].data[offsetIn:]
+
+		// Trim the writable tail too, without moving bytes shared by views.
+		if len(c.components) == 1 && c.tail != nil {
+			c.tail.buf = c.tail.buf[offsetIn:]
+			c.tail.writerIndex -= offsetIn
+		}
 	}
 	for i := range c.components {
 		c.components[i].endOffset -= shift
 	}
 	c.writerIdx -= shift
 	c.readerIdx = 0
-	if c.prevReaderIdx > 0 {
-		if c.prevReaderIdx >= shift {
-			c.prevReaderIdx -= shift
-		} else {
-			c.prevReaderIdx = 0
-		}
-	}
-	if c.prevWriterIdx > 0 {
-		if c.prevWriterIdx >= shift {
-			c.prevWriterIdx -= shift
-		} else {
-			c.prevWriterIdx = 0
-		}
-	}
+	c.prevReaderIdx = max(0, c.prevReaderIdx-shift)
+	c.prevWriterIdx = max(0, c.prevWriterIdx-shift)
 	c.lastHit = 0
 	return c
 }
@@ -406,9 +524,14 @@ func (c *defaultCompositeByteBuf) Clone() ByteBuf {
 
 // Grow increases the writable capacity by v bytes. It ensures the internal
 // tail has at least v additional bytes of spare capacity.
-func (c *defaultCompositeByteBuf) Grow(v int) ByteBuf {
+func (c *defaultCompositeByteBuf) Grow(v int) (result ByteBuf) {
 	if v <= 0 {
 		return c
+	}
+
+	// Existing spare counts too, so compare with the reported capacity.
+	if v > math.MaxInt-c.Cap() {
+		panic(ErrInsufficientSize)
 	}
 	c.ensureTail()
 	c.tail.Grow(v)
@@ -418,13 +541,14 @@ func (c *defaultCompositeByteBuf) Grow(v int) ByteBuf {
 
 // EnsureCapacity guarantees at least n bytes of writable space. Write
 // throughput benefits when the caller sizes the tail up front.
-func (c *defaultCompositeByteBuf) EnsureCapacity(n int) ByteBuf {
+func (c *defaultCompositeByteBuf) EnsureCapacity(n int) (result ByteBuf) {
 	if n < 0 {
 		panic(ErrInsufficientSize)
 	}
 	if n == 0 {
 		return c
 	}
+	c._CheckRoom(n)
 	spare := 0
 	if c.tail != nil {
 		spare = c.tail.Cap() - c.tail.writerIndex
@@ -439,6 +563,26 @@ func (c *defaultCompositeByteBuf) EnsureCapacity(n int) ByteBuf {
 }
 
 // ---------- writable tail machinery ----------
+
+// _CheckRoom rejects n more bytes when the absolute offsets would overflow int.
+func (c *defaultCompositeByteBuf) _CheckRoom(n int) {
+	if n > math.MaxInt-c.writerIdx {
+		panic(ErrInsufficientSize)
+	}
+}
+
+// _SealTail stops appending to the current tail before another component is
+// added. An empty tail component is dropped so it cannot pin unused storage.
+func (c *defaultCompositeByteBuf) _SealTail() {
+	if c.tail == nil {
+		return
+	}
+	if last := len(c.components) - 1; len(c.components[last].data) == 0 {
+		c.components[last] = compositeComponent{}
+		c.components = c.components[:last]
+	}
+	c.tail = nil
+}
 
 // ensureTail prepares a writable tail component. If the current tail is
 // sealed (nil), a fresh *DefaultByteBuf is attached as the last component.
@@ -455,7 +599,7 @@ func (c *defaultCompositeByteBuf) ensureTail() {
 
 // syncTailAfterWrite re-aliases the last component's data against the
 // current tail.Bytes() view and advances the composite writerIdx by delta.
-// Must be called after every tail mutation because DefaultByteBuf.prepare
+// Must be called after every tail mutation because DefaultByteBuf._Prepare
 // may have reallocated the backing array.
 func (c *defaultCompositeByteBuf) syncTailAfterWrite(delta int) {
 	last := len(c.components) - 1
@@ -464,9 +608,10 @@ func (c *defaultCompositeByteBuf) syncTailAfterWrite(delta int) {
 	c.writerIdx += delta
 }
 
-// tailWrite executes fn on the tail, re-aliases the last component, and
-// advances writerIdx by the number of bytes fn wrote.
-func (c *defaultCompositeByteBuf) tailWrite(fn func(t *DefaultByteBuf)) {
+// _TailWrite executes fn, which writes n bytes, on the tail, re-aliases the
+// last component, and advances writerIdx by the number of bytes fn wrote.
+func (c *defaultCompositeByteBuf) _TailWrite(n int, fn func(t *DefaultByteBuf)) {
+	c._CheckRoom(n)
 	c.ensureTail()
 	before := c.tail.writerIndex
 	fn(c.tail)
@@ -479,7 +624,7 @@ func (c *defaultCompositeByteBuf) Write(p []byte) (n int, err error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	c.tailWrite(func(t *DefaultByteBuf) {
+	c._TailWrite(len(p), func(t *DefaultByteBuf) {
 		_, _ = t.Write(p)
 	})
 	return len(p), nil
@@ -493,103 +638,122 @@ func (c *defaultCompositeByteBuf) WriteAt(p []byte, offset int64) (n int, err er
 	if pl == 0 {
 		return 0, nil
 	}
-	maxInt := int(^uint(0) >> 1)
-	if offset < 0 || offset > int64(maxInt-pl) {
+	if offset < 0 || offset > int64(math.MaxInt-pl) {
 		panic(ErrInsufficientSize)
 	}
 	off := int(offset)
 
-	// Region beyond writerIdx: fill any gap with zeros via the tail, then
-	// append p.
+	// The tail owns gap filling and can reserve the full range in one grow.
 	if off >= c.writerIdx {
-		c.tailWrite(func(t *DefaultByteBuf) {
-			gap := off - c.writerIdx
-			for gap > 0 {
-				// Write gap in bounded chunks so a hostile offset cannot
-				// request a GB-scale zero buffer in one shot.
-				chunk := gap
-				const zeroChunk = 4096
-				if chunk > zeroChunk {
-					chunk = zeroChunk
-				}
-				var zeros [zeroChunk]byte
-				_, _ = t.Write(zeros[:chunk])
-				gap -= chunk
-			}
-			_, _ = t.Write(p)
-		})
-		return pl, nil
+		c.ensureTail()
+		before := c.tail.writerIndex
+		n, err = c.tail.WriteAt(p, int64(before+(off-c.writerIdx)))
+		c.syncTailAfterWrite(c.tail.writerIndex - before)
+		return n, err
 	}
 
 	// Overlap with existing components: write through their backing arrays.
 	written := 0
-	pos := off
-	for written < pl && pos < c.writerIdx {
-		compIdx, offIn := c.locate(pos)
-		avail := len(c.components[compIdx].data) - offIn
-		chunk := pl - written
-		if chunk > avail {
-			chunk = avail
+	for pos := off; written < pl && pos < c.writerIdx; pos = off + written {
+		compIdx, offIn := c._Locate(pos)
+		dst := c.components[compIdx].data[offIn:]
+
+		// A split write must not read source bytes that an earlier copy replaced.
+		if written == 0 && pl > len(dst) {
+			p = slices.Clone(p)
 		}
-		copy(c.components[compIdx].data[offIn:offIn+chunk], p[written:written+chunk])
-		written += chunk
-		pos += chunk
+		written += copy(dst, p[written:])
 	}
+
 	// Tail of p beyond writerIdx: extend.
 	if written < pl {
 		remain := p[written:]
-		c.tailWrite(func(t *DefaultByteBuf) {
+		c._TailWrite(len(remain), func(t *DefaultByteBuf) {
 			_, _ = t.Write(remain)
 		})
 	}
 	return pl, nil
 }
 
-func (c *defaultCompositeByteBuf) AppendByte(b byte) ByteBuf {
-	c.tailWrite(func(t *DefaultByteBuf) { t.AppendByte(b) })
+func (c *defaultCompositeByteBuf) AppendByte(b byte) (result ByteBuf) {
+	c._TailWrite(1, func(t *DefaultByteBuf) { t.AppendByte(b) })
 	return c
 }
 
-func (c *defaultCompositeByteBuf) WriteByte(b byte) error {
-	c.tailWrite(func(t *DefaultByteBuf) { _ = t.WriteByte(b) })
+func (c *defaultCompositeByteBuf) WriteByte(b byte) (err error) {
+	c._TailWrite(1, func(t *DefaultByteBuf) { _ = t.WriteByte(b) })
 	return nil
 }
 
-func (c *defaultCompositeByteBuf) WriteBytes(bs []byte) ByteBuf {
+func (c *defaultCompositeByteBuf) WriteBytes(bs []byte) (result ByteBuf) {
 	if len(bs) == 0 {
 		return c
 	}
-	c.tailWrite(func(t *DefaultByteBuf) { t.WriteBytes(bs) })
+	c._TailWrite(len(bs), func(t *DefaultByteBuf) { t.WriteBytes(bs) })
 	return c
 }
 
-func (c *defaultCompositeByteBuf) WriteString(s string) ByteBuf {
+func (c *defaultCompositeByteBuf) WriteString(s string) (result ByteBuf) {
 	if len(s) == 0 {
 		return c
 	}
-	c.tailWrite(func(t *DefaultByteBuf) { t.WriteString(s) })
+	c._TailWrite(len(s), func(t *DefaultByteBuf) { t.WriteString(s) })
 	return c
 }
 
-func (c *defaultCompositeByteBuf) WriteByteBuf(buf ByteBuf) ByteBuf {
+func (c *defaultCompositeByteBuf) WriteByteBuf(buf ByteBuf) (result ByteBuf) {
 	if buf == nil {
 		panic(ErrNilObject)
 	}
+
+	// Reject before Bytes, which consolidates a composite source.
+	c._CheckRoom(buf.ReadableBytes())
 	c.WriteBytes(buf.Bytes())
 	return c
 }
 
-func (c *defaultCompositeByteBuf) WriteReader(reader io.Reader) ByteBuf {
+func (c *defaultCompositeByteBuf) WriteReader(reader io.Reader) (result ByteBuf) {
 	if reader == nil {
 		panic(ErrNilObject)
 	}
-	c.tailWrite(func(t *DefaultByteBuf) { t.WriteReader(reader) })
+
+	// Check another implementation before the tail exists, since its methods
+	// may change c; c is restored if its length does not fit.
+	checked := false
+	switch r := reader.(type) {
+	case *DefaultByteBuf, *defaultCompositeByteBuf:
+	case ByteBuf:
+		c._External(r, false)
+		checked = true
+	}
+	c.ensureTail()
+	tail := c.tail
+	before := tail.writerIndex
+
+	// A reader can deliver bytes before failing. Publish them even on panic.
+	defer func() {
+		n := tail.writerIndex - before
+		if c.tail == tail {
+			c.syncTailAfterWrite(n)
+			return
+		}
+
+		// The reader restructured c, for example through Bytes, so keep the
+		// delivered bytes as their own component.
+		if n > 0 {
+			c._SealTail()
+			end := c.writerIdx + n
+			c.components = append(c.components, compositeComponent{data: tail.buf[before:tail.writerIndex], endOffset: end})
+			c.writerIdx = end
+		}
+	}()
+	tail._WriteReader(reader, math.MaxInt-c.writerIdx, checked)
 	return c
 }
 
-func (c *defaultCompositeByteBuf) WriteInt16(v int16) ByteBuf  { c.WriteUInt16(uint16(v)); return c }
-func (c *defaultCompositeByteBuf) WriteInt32(v int32) ByteBuf  { c.WriteUInt32(uint32(v)); return c }
-func (c *defaultCompositeByteBuf) WriteInt64(v int64) ByteBuf  { c.WriteUInt64(uint64(v)); return c }
+func (c *defaultCompositeByteBuf) WriteInt16(v int16) ByteBuf   { c.WriteUInt16(uint16(v)); return c }
+func (c *defaultCompositeByteBuf) WriteInt32(v int32) ByteBuf   { c.WriteUInt32(uint32(v)); return c }
+func (c *defaultCompositeByteBuf) WriteInt64(v int64) ByteBuf   { c.WriteUInt64(uint64(v)); return c }
 func (c *defaultCompositeByteBuf) WriteInt16LE(v int16) ByteBuf { c.WriteUInt16LE(uint16(v)); return c }
 func (c *defaultCompositeByteBuf) WriteInt32LE(v int32) ByteBuf { c.WriteUInt32LE(uint32(v)); return c }
 func (c *defaultCompositeByteBuf) WriteInt64LE(v int64) ByteBuf { c.WriteUInt64LE(uint64(v)); return c }
@@ -659,11 +823,46 @@ func (c *defaultCompositeByteBuf) Read(p []byte) (n int, err error) {
 	if toCopy > len(p) {
 		toCopy = len(p)
 	}
-	startComp, startOff := c.locate(c.readerIdx)
+	startComp, startOff := c._Locate(c.readerIdx)
 	first := c.components[startComp].data[startOff:]
-	copied := copy(p, first[:min(len(first), toCopy)])
+	if len(first) >= toCopy {
+		// copy handles overlap within one segment.
+		copy(p, first[:toCopy])
+		c.readerIdx += toCopy
+		return toCopy, nil
+	}
+
+	// Copying the earlier segments overwrites a later one that shares memory
+	// with the part of p they fill, for example when p is the room of a
+	// shared buffer. Stage the copy then. Comparing addresses follows
+	// crypto/internal/alias.
+	dst := p[:toCopy]
+	staged := false
+	lo := uintptr(unsafe.Pointer(unsafe.SliceData(dst)))
+	end := lo + uintptr(len(first))
+	left := toCopy - len(first)
+	for _, comp := range c.components[startComp+1:] {
+		if left <= 0 {
+			break
+		}
+		size := min(len(comp.data), left)
+		start := uintptr(unsafe.Pointer(unsafe.SliceData(comp.data)))
+		if start < end && lo < start+uintptr(size) {
+			staged = true
+			break
+		}
+		end += uintptr(size)
+		left -= size
+	}
+	if staged {
+		dst = make([]byte, toCopy)
+	}
+	copied := copy(dst, first)
 	for i := startComp + 1; copied < toCopy; i++ {
-		copied += copy(p[copied:toCopy], c.components[i].data)
+		copied += copy(dst[copied:], c.components[i].data)
+	}
+	if staged {
+		copy(p, dst)
 	}
 	c.readerIdx += toCopy
 	return toCopy, nil
@@ -677,16 +876,16 @@ func (c *defaultCompositeByteBuf) MustReadByte() byte {
 	return b
 }
 
-func (c *defaultCompositeByteBuf) ReadByte() (byte, error) {
+func (c *defaultCompositeByteBuf) ReadByte() (value byte, err error) {
 	if c.readerIdx >= c.writerIdx {
 		return 0, ErrInsufficientSize
 	}
-	compIdx, off := c.locate(c.readerIdx)
+	compIdx, off := c._Locate(c.readerIdx)
 	c.readerIdx++
 	return c.components[compIdx].data[off], nil
 }
 
-func (c *defaultCompositeByteBuf) ReadBytes(n int) []byte {
+func (c *defaultCompositeByteBuf) ReadBytes(n int) (result []byte) {
 	if n < 0 {
 		panic(ErrInsufficientSize)
 	}
@@ -696,7 +895,7 @@ func (c *defaultCompositeByteBuf) ReadBytes(n int) []byte {
 	if c.ReadableBytes() < n {
 		panic(ErrInsufficientSize)
 	}
-	startComp, startOff := c.locate(c.readerIdx)
+	startComp, startOff := c._Locate(c.readerIdx)
 	remain := c.components[startComp].data[startOff:]
 	if len(remain) >= n {
 		c.readerIdx += n
@@ -711,37 +910,35 @@ func (c *defaultCompositeByteBuf) ReadBytes(n int) []byte {
 	return out
 }
 
-func (c *defaultCompositeByteBuf) ReadByteBuf(n int) ByteBuf {
-	bs := c.ReadBytes(n)
+func (c *defaultCompositeByteBuf) ReadByteBuf(n int) (result ByteBuf) {
+	if n < 0 || n > c.ReadableBytes() {
+		panic(ErrInsufficientSize)
+	}
 	buf := newDefaultByteBuf()
-	buf.WriteBytes(bs)
+	if n > 0 {
+		buf._Prepare(n)
+		c._ReadMultiByte(buf.buf, n)
+		buf.writerIndex = n
+	}
 	return buf
 }
 
-func (c *defaultCompositeByteBuf) ReadWriter(writer io.Writer) ByteBuf {
-	segs := c.decomposeReadable()
-	if len(segs) == 0 {
-		return c
-	}
-	written := int64(0)
-	for _, seg := range segs {
-		n, err := writer.Write(seg)
-		written += int64(n)
-		if err != nil {
-			c.readerIdx += int(written)
+func (c *defaultCompositeByteBuf) ReadWriter(writer io.Writer) (result ByteBuf) {
+	if c.ReadableBytes() > 0 {
+		i, off := c._Locate(c.readerIdx)
+		if _, err := c._Drain(writer, i, off); err != nil {
 			panic(err)
 		}
 	}
-	c.readerIdx += int(written)
 	return c
 }
 
-// readMultiByte fetches n bytes into dst[:n], advancing the reader.
-func (c *defaultCompositeByteBuf) readMultiByte(dst []byte, n int) {
+// _ReadMultiByte fetches n bytes into dst[:n], advancing the reader.
+func (c *defaultCompositeByteBuf) _ReadMultiByte(dst []byte, n int) {
 	if c.ReadableBytes() < n {
 		panic(ErrInsufficientSize)
 	}
-	startComp, startOff := c.locate(c.readerIdx)
+	startComp, startOff := c._Locate(c.readerIdx)
 	first := c.components[startComp].data[startOff:]
 	if len(first) >= n {
 		copy(dst[:n], first[:n])
@@ -755,21 +952,21 @@ func (c *defaultCompositeByteBuf) readMultiByte(dst []byte, n int) {
 	c.readerIdx += n
 }
 
-func (c *defaultCompositeByteBuf) ReadUInt16() uint16 {
+func (c *defaultCompositeByteBuf) ReadUInt16() (value uint16) {
 	var tmp [2]byte
-	c.readMultiByte(tmp[:], 2)
+	c._ReadMultiByte(tmp[:], 2)
 	return binary.BigEndian.Uint16(tmp[:])
 }
 
-func (c *defaultCompositeByteBuf) ReadUInt32() uint32 {
+func (c *defaultCompositeByteBuf) ReadUInt32() (value uint32) {
 	var tmp [4]byte
-	c.readMultiByte(tmp[:], 4)
+	c._ReadMultiByte(tmp[:], 4)
 	return binary.BigEndian.Uint32(tmp[:])
 }
 
-func (c *defaultCompositeByteBuf) ReadUInt64() uint64 {
+func (c *defaultCompositeByteBuf) ReadUInt64() (value uint64) {
 	var tmp [8]byte
-	c.readMultiByte(tmp[:], 8)
+	c._ReadMultiByte(tmp[:], 8)
 	return binary.BigEndian.Uint64(tmp[:])
 }
 
@@ -784,21 +981,21 @@ func (c *defaultCompositeByteBuf) ReadFloat64() float64 {
 	return math.Float64frombits(c.ReadUInt64())
 }
 
-func (c *defaultCompositeByteBuf) ReadUInt16LE() uint16 {
+func (c *defaultCompositeByteBuf) ReadUInt16LE() (value uint16) {
 	var tmp [2]byte
-	c.readMultiByte(tmp[:], 2)
+	c._ReadMultiByte(tmp[:], 2)
 	return binary.LittleEndian.Uint16(tmp[:])
 }
 
-func (c *defaultCompositeByteBuf) ReadUInt32LE() uint32 {
+func (c *defaultCompositeByteBuf) ReadUInt32LE() (value uint32) {
 	var tmp [4]byte
-	c.readMultiByte(tmp[:], 4)
+	c._ReadMultiByte(tmp[:], 4)
 	return binary.LittleEndian.Uint32(tmp[:])
 }
 
-func (c *defaultCompositeByteBuf) ReadUInt64LE() uint64 {
+func (c *defaultCompositeByteBuf) ReadUInt64LE() (value uint64) {
 	var tmp [8]byte
-	c.readMultiByte(tmp[:], 8)
+	c._ReadMultiByte(tmp[:], 8)
 	return binary.LittleEndian.Uint64(tmp[:])
 }
 
@@ -817,8 +1014,8 @@ func (c *defaultCompositeByteBuf) ReadFloat64LE() float64 {
 // Slice returns a sub-composite view over [from, from+length) within the
 // readable region. The view shares component storage with the parent and
 // is itself a ByteBuf.
-func (c *defaultCompositeByteBuf) Slice(from, length int) ByteBuf {
-	if from < 0 || length < 0 || from+length > c.ReadableBytes() {
+func (c *defaultCompositeByteBuf) Slice(from, length int) (result ByteBuf) {
+	if from < 0 || length < 0 || from > c.ReadableBytes()-length {
 		panic(ErrInsufficientSize)
 	}
 	sub := &defaultCompositeByteBuf{}
@@ -828,14 +1025,15 @@ func (c *defaultCompositeByteBuf) Slice(from, length int) ByteBuf {
 	}
 	startAbs := c.readerIdx + from
 	endAbs := startAbs + length
-	startComp, startOffIn := c.locate(startAbs)
-	endComp, endOffInIncl := c.locate(endAbs - 1)
+	startComp, startOffIn := c._Locate(startAbs)
+	endComp, endOffInIncl := c._Locate(endAbs - 1)
 	if startComp == endComp {
 		data := c.components[startComp].data[startOffIn : endOffInIncl+1]
 		sub.components = []compositeComponent{{data: data, endOffset: length}}
 		sub.writerIdx = length
 		return sub
 	}
+	sub.components = make([]compositeComponent, 0, endComp-startComp+1)
 	acc := 0
 	firstData := c.components[startComp].data[startOffIn:]
 	acc += len(firstData)
@@ -854,10 +1052,16 @@ func (c *defaultCompositeByteBuf) Slice(from, length int) ByteBuf {
 
 // Duplicate returns an independent view that shares components with c but
 // has its own reader/writer and mark indices.
-func (c *defaultCompositeByteBuf) Duplicate() ByteBuf {
+func (c *defaultCompositeByteBuf) Duplicate() (result ByteBuf) {
 	sub := &defaultCompositeByteBuf{}
 	sub.refcnt.Store(1)
-	sub.components = append([]compositeComponent(nil), c.components...)
+	parts := c.components
+
+	// An empty tail shares no bytes; copying it would pin its reserved storage.
+	if last := len(parts) - 1; last >= 0 && len(parts[last].data) == 0 {
+		parts = parts[:last]
+	}
+	sub.components = append([]compositeComponent(nil), parts...)
 	sub.readerIdx = c.readerIdx
 	sub.writerIdx = c.writerIdx
 	return sub
@@ -898,32 +1102,56 @@ func (c *defaultCompositeByteBuf) RefCnt() int32 {
 
 // ---------- io.WriterTo ----------
 
-// WriteTo drains the readable region to w. When w is a *net.TCPConn or
-// *net.UnixConn, the net.Buffers.WriteTo fast path collapses the
-// components into a single writev(2) syscall without pre-merging.
-func (c *defaultCompositeByteBuf) WriteTo(w io.Writer) (int64, error) {
-	segs := c.decomposeReadable()
-	if len(segs) == 0 {
+// WriteTo drains the readable region. TCP and Unix sockets can batch
+// multiple components via net.Buffers without copying their contents.
+func (c *defaultCompositeByteBuf) WriteTo(w io.Writer) (n int64, err error) {
+	if c.ReadableBytes() == 0 {
 		return 0, nil
 	}
+	i, off := c._Locate(c.readerIdx)
 	switch w.(type) {
 	case *net.TCPConn, *net.UnixConn:
-		bufs := net.Buffers(segs)
-		n, err := bufs.WriteTo(w)
-		if n > 0 {
+		if i+1 < len(c.components) {
+			bufs := make(net.Buffers, 0, len(c.components)-i)
+			for _, part := range c.components[i:] {
+				if len(part.data) > off {
+					bufs = append(bufs, part.data[off:])
+				}
+				off = 0
+			}
+			n, err = bufs.WriteTo(w)
 			c.readerIdx += int(n)
+			return n, err
 		}
-		return n, err
 	}
-	var total int64
-	for _, seg := range segs {
-		n, err := w.Write(seg)
+	return c._Drain(w, i, off)
+}
+
+func (c *defaultCompositeByteBuf) _Drain(w io.Writer, i, off int) (total int64, err error) {
+	// The destination can append to this same tail while we drain.
+	end := c.writerIdx
+	for _, part := range c.components[i:] {
+		if c.readerIdx >= end {
+			break
+		}
+		seg := part.data[off:]
+		off = 0
+		seg = seg[:min(len(seg), end-c.readerIdx)]
+		if len(seg) == 0 {
+			continue
+		}
+		n, writeErr := w.Write(seg)
+		if n < 0 || n > len(seg) {
+			return total, io.ErrShortWrite
+		}
+		c.readerIdx += n
 		total += int64(n)
-		if err != nil {
-			c.readerIdx += int(total)
-			return total, err
+		if writeErr != nil {
+			return total, writeErr
+		}
+		if n < len(seg) {
+			return total, io.ErrShortWrite
 		}
 	}
-	c.readerIdx += int(total)
 	return total, nil
 }

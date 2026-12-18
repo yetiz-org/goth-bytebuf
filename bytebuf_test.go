@@ -50,7 +50,7 @@ func TestDefaultByteBuf_WriteInt32(t *testing.T) {
 func TestDefaultByteBuf_WriteInt64(t *testing.T) {
 	buf := EmptyByteBuf()
 	buf.WriteInt64(math.MaxInt64)
-	assert.EqualValues(t, math.MaxInt64, buf.ReadInt64())
+	assert.EqualValues(t, int64(math.MaxInt64), buf.ReadInt64())
 }
 
 func TestDefaultByteBuf_WriteUInt16(t *testing.T) {
@@ -62,7 +62,7 @@ func TestDefaultByteBuf_WriteUInt16(t *testing.T) {
 func TestDefaultByteBuf_WriteUInt32(t *testing.T) {
 	buf := EmptyByteBuf()
 	buf.WriteUInt32(math.MaxUint32)
-	assert.EqualValues(t, math.MaxUint32, buf.ReadUInt32())
+	assert.EqualValues(t, uint32(math.MaxUint32), buf.ReadUInt32())
 }
 
 func TestDefaultByteBuf_WriteUInt64(t *testing.T) {
@@ -113,7 +113,7 @@ func TestDefaultByteBuf_Mark(t *testing.T) {
 	buf.MarkReaderIndex()
 	assert.EqualValues(t, 8, buf.WriterIndex())
 	assert.EqualValues(t, 0, buf.ReaderIndex())
-	assert.EqualValues(t, math.MaxInt64, buf.ReadInt64())
+	assert.EqualValues(t, int64(math.MaxInt64), buf.ReadInt64())
 	assert.EqualValues(t, 8, buf.ReaderIndex())
 	buf.ResetWriterIndex()
 	buf.ResetReaderIndex()
@@ -121,7 +121,7 @@ func TestDefaultByteBuf_Mark(t *testing.T) {
 	assert.EqualValues(t, 0, buf.ReaderIndex())
 	buf.WriteUInt64(math.MaxInt64 - 1)
 	assert.EqualValues(t, 8, buf.WriterIndex())
-	assert.EqualValues(t, math.MaxInt64-1, buf.ReadInt64())
+	assert.EqualValues(t, int64(math.MaxInt64-1), buf.ReadInt64())
 	assert.EqualValues(t, 8, buf.ReaderIndex())
 	assert.EqualValues(t, 0, buf.ReadableBytes())
 	buf.Reset()
@@ -475,7 +475,7 @@ func TestCompact_EdgeCases(t *testing.T) {
 		assert.Equal(t, 3, b.WriterIndex())
 		assert.Equal(t, "def", string(b.Bytes()))
 		// marked indices should be adjusted
-		assert.Equal(t, 0, b.(*DefaultByteBuf).prevReaderIndex)
+		assert.Equal(t, ^0, b.(*DefaultByteBuf).prevReaderIndex) // mark at 0, stored complemented
 		assert.Equal(t, 3, b.(*DefaultByteBuf).prevWriterIndex)
 	})
 }
